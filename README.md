@@ -18,13 +18,13 @@ Kartu menutup sendiri setelah tidak disentuh, dan maskot bisa digeser ke mana sa
 
 ### Kesehatan Mac di menu bar
 
-Kecepatan unduh dan unggah selalu tampil di menu bar, dengan satuan KB, MB, atau GB yang menyesuaikan sendiri. Klik ikonnya untuk melihat CPU, RAM, disk, baterai, kualitas Wi-Fi, dan tombol tes kecepatan internet bawaan macOS.
+Kecepatan unduh dan unggah selalu tampil di menu bar, dengan satuan KB, MB, atau GB yang menyesuaikan sendiri. Di sebelahnya ada ikon RAM yang menampilkan persen terpakai, tekanan memori, dan GB terpakai dari total (misalnya `83% Warning` di atas `14.3/17.2 GB`). Ikon dan teksnya hijau saat Normal, oranye saat Warning, dan merah saat Critical. Klik ikonnya untuk melihat CPU, RAM, disk, baterai, kualitas Wi-Fi, dan tombol tes kecepatan internet bawaan macOS.
 
 RAM ditampilkan bersama tekanan memori (Normal, Warning, Critical) versi macOS. Persen RAM terpakai yang tinggi sering terlihat mengkhawatirkan padahal sistem masih santai. Warna bar RAM mengikuti tekanan memori, jadi hijau berarti memang aman.
 
 ### Pantau server lewat SSH (opsional)
 
-Kalau kamu punya VPS, WidgetKu bisa membaca CPU, RAM, disk, load, lalu lintas jaringan, jumlah container Docker, ping, dan uptime lewat satu perintah SSH baca saja tiap 30 detik. Bagian ini hanya muncul kalau kamu mengaturnya.
+Kalau kamu punya VPS (satu atau lebih), WidgetKu bisa membaca CPU, RAM, disk, load, lalu lintas jaringan, jumlah container Docker, ping, dan uptime lewat satu perintah SSH baca saja tiap 30 detik. Bagian ini hanya muncul kalau kamu mengaturnya.
 
 ## Kebutuhan
 
@@ -45,10 +45,12 @@ Skrip ini mengompilasi `~/Applications/UsageWidget.app` dan memasang LaunchAgent
 ### Mengatur VPS
 
 ```bash
-defaults write com.dreinst.usage-widget vpsHost user@alamat-server
+defaults write com.dreinst.usage-widget vpsHosts -array "utama=user@server-1" "cadangan=user@server-2"
 ```
 
-Pastikan `ssh user@alamat-server` sudah bisa masuk tanpa kata sandi (pakai kunci SSH), lalu jalankan ulang `./build.sh`. Untuk menghapusnya: `defaults delete com.dreinst.usage-widget vpsHost`.
+Tiap entri berformat `nama=user@alamat`, dan namanya jadi judul bagian di panel menu bar (misalnya VPS UTAMA). Semua server dibaca bersamaan. Pastikan `ssh user@alamat` sudah bisa masuk tanpa kata sandi (pakai kunci SSH), lalu jalankan ulang `./build.sh`. Untuk menghapusnya: `defaults delete com.dreinst.usage-widget vpsHosts`.
+
+Pengaturan lama `vpsHost` (satu server tanpa nama) masih dibaca selama `vpsHosts` belum diisi.
 
 ### Pintasan
 
@@ -64,7 +66,7 @@ Pastikan `ssh user@alamat-server` sudah bisa masuk tanpa kata sandi (pakai kunci
 WidgetKu tidak punya server dan tidak memakai analitik. Log Claude Code dibaca langsung dari `~/.claude`, dan hasil hitungannya disimpan di `~/Library/Application Support/UsageWidget`. Koneksi keluarnya hanya tiga:
 
 - `api.anthropic.com` untuk angka kuota, memakai token login Claude Code yang sudah ada di Keychain (tiap 5 menit)
-- server VPS kamu lewat SSH, hanya kalau `vpsHost` diatur
+- server VPS kamu lewat SSH, hanya kalau `vpsHosts` diatur
 - tes kecepatan `networkQuality` bawaan macOS, hanya saat tombolnya ditekan
 
 ## Lisensi

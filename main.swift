@@ -7,8 +7,16 @@ import Carbon
 import CoreWLAN
 
 let home = FileManager.default.homeDirectoryForCurrentUser.path
-// Server VPS opsional, diatur lewat: defaults write com.dreinst.usage-widget vpsHost user@host
-let vpsHost = UserDefaults.standard.string(forKey: "vpsHost") ?? ""
+// Server VPS opsional, bisa lebih dari satu, diatur lewat:
+//   defaults write com.dreinst.usage-widget vpsHosts -array "nama=user@host" "nama2=user@host2"
+// Kunci lama vpsHost (satu server tanpa nama) tetap dibaca kalau vpsHosts kosong.
+struct VPSHost { let name: String, host: String }
+let vpsHosts: [VPSHost] = (UserDefaults.standard.stringArray(forKey: "vpsHosts") ?? [UserDefaults.standard.string(forKey: "vpsHost") ?? ""])
+    .filter { !$0.isEmpty }
+    .map { e in
+        let p = e.split(separator: "=", maxSplits: 1).map(String.init)
+        return p.count == 2 ? VPSHost(name: p[0], host: p[1]) : VPSHost(name: "VPS", host: e)
+    }
 
 // MARK: umum
 
@@ -317,7 +325,7 @@ read l _ < /proc/loadavg
 echo $cpu $l $(nproc) $(free -m | awk '/Mem/{print $2, $7}') $(df -BG -P / | awk 'NR==2{print $3+0, $2+0, $5+0}') $(docker ps -q | wc -l) $(docker ps -aq | wc -l) $((r2-r1)) $((t2-t1)) $r2 $t2 $(cut -d. -f1 /proc/uptime)
 """#
 
-func fetchVPS() -> VPS? {
+func fetchVPS(_ vpsHost: String) -> VPS? {
     let v = sh("/usr/bin/ssh", ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", vpsHost, vpsScript]).split(separator: " ").compactMap { Double($0) }
     guard v.count == 15 else { return nil }
     var x = VPS(cpu: v[0], load: v[1], cores: Int(v[2]), ramTotal: v[3], ramAvail: v[4], diskUsed: v[5], diskTotal: v[6], diskPct: v[7],
@@ -344,9 +352,10 @@ final class Sys: ObservableObject {
     @Published var rssi = 0
     @Published var noise = 0
     @Published var channel = 0
-    @Published var vps: VPS?
-    @Published var vpsAt: Date?
-    @Published var vpsLoading = false
+    // Data tiap VPS disimpan per alamat host.
+    @Published var vps: [String: VPS] = [:]
+    @Published var vpsAt: [String: Date] = [:]
+    @Published var vpsLoading: Set<String> = []
     @Published var speed: (dl: Double, ul: Double, rpm: Int, at: Date)?
     @Published var testing = false
     var timer: Timer?, lastNet: (UInt64, UInt64, Date)?, ticks = 0
@@ -380,11 +389,14 @@ final class Sys: ObservableObject {
             wifiRate = w.transmitRate(); rssi = w.rssiValue(); noise = w.noiseMeasurement(); channel = w.wlanChannel()?.channelNumber ?? 0
         }
 
-        if ticks % 15 == 0 && !vpsLoading && !vpsHost.isEmpty {
-            vpsLoading = true
-            DispatchQueue.global(qos: .utility).async {
-                let v = fetchVPS()
-                DispatchQueue.main.async { self.vps = v; self.vpsAt = Date(); self.vpsLoading = false }
+        // Semua VPS diambil bersamaan, masing-masing di antrean sendiri.
+        if ticks % 15 == 0 {
+            for h in vpsHosts.map(\.host) where !vpsLoading.contains(h) {
+                vpsLoading.insert(h)
+                DispatchQueue.global(qos: .utility).async {
+                    let v = fetchVPS(h)
+                    DispatchQueue.main.async { self.vps[h] = v; self.vpsAt[h] = Date(); self.vpsLoading.remove(h) }
+                }
             }
         }
         ticks += 1
@@ -766,8 +778,14 @@ struct Widget: View {
         HStack(spacing: 8) {
             HopMascot(size: 30, busy: store.sessions.busy > 0)
             VStack(alignment: .leading, spacing: 1) {
-                Text(store.s?.quota?.five.map(pct) ?? "…").font(mono(13, .bold)).foregroundStyle(levelColor(store.s?.quota?.five ?? 0))
-                Text(store.s?.quota?.week.map { pct($0) + " wk" } ?? "").font(mono(9, .medium)).foregroundStyle(.white.opacity(0.6))
+                // Paket tanpa batas 5 jam (misalnya Ultra): angka besar memakai kuota mingguan.
+                if let q = store.s?.quota, q.five == nil {
+                    Text(q.week.map(pct) ?? "…").font(mono(13, .bold)).foregroundStyle(levelColor(q.week ?? 0))
+                    Text("weekly").font(mono(9, .medium)).foregroundStyle(.white.opacity(0.6))
+                } else {
+                    Text(store.s?.quota?.five.map(pct) ?? "…").font(mono(13, .bold)).foregroundStyle(levelColor(store.s?.quota?.five ?? 0))
+                    Text(store.s?.quota?.week.map { pct($0) + " wk" } ?? "").font(mono(9, .medium)).foregroundStyle(.white.opacity(0.6))
+                }
             }
         }
         .padding(.horizontal, 10).padding(.vertical, 8)
@@ -793,7 +811,10 @@ struct Widget: View {
             }
 
             if let s = store.s {
-                Quota(label: "5-hour session", value: s.quota?.five, reset: s.quota?.fiveAt, at: s.quota?.at)
+                // Baris 5 jam disembunyikan kalau API tidak mengirim five_hour (paket Ultra).
+                if s.quota == nil || s.quota?.five != nil {
+                    Quota(label: "5-hour session", value: s.quota?.five, reset: s.quota?.fiveAt, at: s.quota?.at)
+                }
                 Quota(label: "Weekly", value: s.quota?.week, reset: s.quota?.weekAt, at: s.quota?.at)
 
                 let n = store.sessions
@@ -865,34 +886,39 @@ struct SysPanel: View {
                 Button(sys.testing ? "Testing speed… (~20 s)" : "Test internet speed") { sys.speedTest() }
                     .disabled(sys.testing).controlSize(.small)
             }
-            if !vpsHost.isEmpty { Section(icon: "server.rack", title: "VPS") {
-                if let v = sys.vps {
-                    Meter(label: "CPU", value: v.cpu)
-                    Meter(label: "RAM", value: (v.ramTotal - v.ramAvail) / v.ramTotal * 100)
-                    Meter(label: "Disk", value: v.diskPct)
-                    Line(label: "Load", value: (String(format: "%.2f · %d cores", v.load, v.cores)))
-                    Line(label: "RAM", value: (String(format: "%.1f of %.1f GB", (v.ramTotal - v.ramAvail) / 1024, v.ramTotal / 1024)))
-                    Line(label: "Disk", value: "\(Int(v.diskUsed)) of \(Int(v.diskTotal)) GB")
-                    Line(label: "↓ In", value: fmtRate(v.rx))
-                    Line(label: "↑ Out", value: fmtRate(v.tx))
-                    Line(label: "Total since boot", value: "↓ \(fmtGB(v.rxTotal)) · ↑ \(fmtGB(v.txTotal))")
-                    Line(label: "Ping from Mac", value: v.ping.map { (String(format: "%.0f ms", $0)) } ?? "unavailable")
-                    Line(label: "Container", value: "\(v.up) running of \(v.all)")
-                    Line(label: "Uptime", value: "\(Int(v.uptime) / 86400)d \(Int(v.uptime) % 86400 / 3600)h")
-                } else if sys.vpsLoading {
-                    HStack { ProgressView().controlSize(.small); Text("Connecting to VPS…").font(mono(11, .regular)) }
-                } else {
-                    Text("VPS unreachable").font(mono(11, .regular)).foregroundStyle(.white.opacity(0.5))
-                }
-                if let at = sys.vpsAt {
-                    Text("VPS updated \(at.formatted(.dateTime.hour().minute().second()))").font(mono(9, .regular))
-                        .foregroundStyle(.white.opacity(0.4)).frame(maxWidth: .infinity, alignment: .trailing)
-                }
-            } }
+            ForEach(vpsHosts, id: \.host) { h in vpsSection(h) }
         }
         .foregroundStyle(.white)
         .padding(14)
         .frame(width: 300)
+    }
+
+    // Satu bagian per VPS, judulnya memakai nama dari pengaturan vpsHosts.
+    func vpsSection(_ h: VPSHost) -> some View {
+        Section(icon: "server.rack", title: h.name == "VPS" ? "VPS" : "VPS " + h.name.uppercased()) {
+            if let v = sys.vps[h.host] {
+                Meter(label: "CPU", value: v.cpu)
+                Meter(label: "RAM", value: (v.ramTotal - v.ramAvail) / v.ramTotal * 100)
+                Meter(label: "Disk", value: v.diskPct)
+                Line(label: "Load", value: (String(format: "%.2f · %d cores", v.load, v.cores)))
+                Line(label: "RAM", value: (String(format: "%.1f of %.1f GB", (v.ramTotal - v.ramAvail) / 1024, v.ramTotal / 1024)))
+                Line(label: "Disk", value: "\(Int(v.diskUsed)) of \(Int(v.diskTotal)) GB")
+                Line(label: "↓ In", value: fmtRate(v.rx))
+                Line(label: "↑ Out", value: fmtRate(v.tx))
+                Line(label: "Total since boot", value: "↓ \(fmtGB(v.rxTotal)) · ↑ \(fmtGB(v.txTotal))")
+                Line(label: "Ping from Mac", value: v.ping.map { (String(format: "%.0f ms", $0)) } ?? "unavailable")
+                Line(label: "Container", value: "\(v.up) running of \(v.all)")
+                Line(label: "Uptime", value: "\(Int(v.uptime) / 86400)d \(Int(v.uptime) % 86400 / 3600)h")
+            } else if sys.vpsLoading.contains(h.host) {
+                HStack { ProgressView().controlSize(.small); Text("Connecting to VPS…").font(mono(11, .regular)) }
+            } else {
+                Text("VPS unreachable").font(mono(11, .regular)).foregroundStyle(.white.opacity(0.5))
+            }
+            if let at = sys.vpsAt[h.host] {
+                Text("VPS updated \(at.formatted(.dateTime.hour().minute().second()))").font(mono(9, .regular))
+                    .foregroundStyle(.white.opacity(0.4)).frame(maxWidth: .infinity, alignment: .trailing)
+                }
+        }
     }
 }
 
@@ -976,6 +1002,12 @@ statusItem.button?.image = NSImage(systemSymbolName: "gauge.with.dots.needle.50p
 statusItem.button?.imagePosition = .imageLeading
 statusItem.button?.target = delegate
 statusItem.button?.action = #selector(AppDelegate.togglePopover(_:))
+// RAM punya ikon sendiri di kiri kecepatan jaringan. Klik juga membuka panel yang sama.
+let ramItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+ramItem.button?.image = NSImage(systemSymbolName: "memorychip", accessibilityDescription: "RAM")
+ramItem.button?.imagePosition = .imageLeading
+ramItem.button?.target = delegate
+ramItem.button?.action = #selector(AppDelegate.togglePopover(_:))
 
 // Jendela lebih besar dari kartu sebesar pad (transparan) supaya pantulan, miring, dan bayangan tidak terpotong.
 let pad: CGFloat = 20
@@ -994,7 +1026,7 @@ func beginTransition(expand: Bool) {
 }
 
 // Kecepatan unduh dan unggah selalu tampil di menu bar, dua baris kecil di samping ikon. Satuan KB, MB, atau GB menyesuaikan besarnya.
-var menuNet = netBytes(), menuNetAt = Date()
+var menuNet = netBytes(), menuNetAt = Date(), ramIconLevel = -1
 func updateMenuSpeed() {
     let (i, o) = netBytes(), now = Date(), dt = now.timeIntervalSince(menuNetAt)
     let down = i >= menuNet.0 ? Double(i - menuNet.0) / dt : 0, up = o >= menuNet.1 ? Double(o - menuNet.1) / dt : 0
@@ -1005,6 +1037,21 @@ func updateMenuSpeed() {
     let t = NSAttributedString(string: "↑ \(fmtRate(up))\n↓ \(fmtRate(down))", attributes: [
         .font: NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .medium), .paragraphStyle: para, .baselineOffset: -5])
     statusItem.button?.attributedTitle = t
+
+    // RAM: persen dan nama tekanan memori di atas, GB terpakai dari total di bawah.
+    // Teks dan ikon chip diwarnai menurut tekanan memori: hijau Normal, oranye Warning, merah Critical.
+    let used = ramUsed(), total = Double(ProcessInfo.processInfo.physicalMemory), lvl = ramPressure()
+    let warna = NSColor(pressureColor(lvl))
+    ramItem.button?.attributedTitle = NSAttributedString(
+        string: "\(pct(used / total * 100)) \(pressureName(lvl))\n" + String(format: "%.1f/%.1f GB", used / 1e9, total / 1e9),
+        attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .medium), .paragraphStyle: para,
+                     .baselineOffset: -5, .foregroundColor: warna])
+    if lvl != ramIconLevel {
+        ramIconLevel = lvl
+        ramItem.button?.image = NSImage(systemSymbolName: "memorychip", accessibilityDescription: "RAM")?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors: [warna]))
+    }
+    ramItem.button?.toolTip = "RAM \(String(format: "%.1f of %.1f GB", used / 1e9, total / 1e9)), pressure \(pressureName(lvl))"
 }
 updateMenuSpeed()
 Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { _ in updateMenuSpeed() }
